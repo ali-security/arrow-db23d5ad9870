@@ -51,10 +51,12 @@
 #include "arrow/type_fwd.h"
 #include "arrow/util/bit_util.h"
 #include "arrow/util/checked_cast.h"
+#include "arrow/util/endian.h"
 #include "arrow/util/io_util.h"
 #include "arrow/util/key_value_metadata.h"
 #include "arrow/util/ubsan.h"
 
+#include "generated/File_generated.h"     // IWYU pragma: keep
 #include "generated/Message_generated.h"  // IWYU pragma: keep
 
 namespace arrow {
@@ -1227,40 +1229,55 @@ struct FileGeneratorWriterHelper : public FileWriterHelper {
   Status ReadBatches(const IpcReadOptions& options, RecordBatchVector* out_batches,
                      ReadStats* out_stats = nullptr,
                      MetadataVector* out_metadata_list = nullptr) override {
-    std::shared_ptr<io::RandomAccessFile> buf_reader;
-    if (kCoalesce) {
-      // Use a non-zero-copy enabled BufferReader so we can test paths properly
-      buf_reader = std::make_shared<NoZeroCopyBufferReader>(buffer_);
-    } else {
-      buf_reader = std::make_shared<io::BufferReader>(buffer_);
-    }
-    AsyncGenerator<std::shared_ptr<RecordBatch>> generator;
-
-    {
-      auto fut = RecordBatchFileReader::OpenAsync(buf_reader, footer_offset_, options);
-      // Do NOT assert OK since some tests check whether this fails properly
-      EXPECT_FINISHES(fut);
-      ARROW_ASSIGN_OR_RAISE(auto reader, fut.result());
-      EXPECT_EQ(num_batches_written_, reader->num_record_batches());
-      // Generator will keep reader alive internally
-      ARROW_ASSIGN_OR_RAISE(generator, reader->GetRecordBatchGenerator(kCoalesce));
-    }
-
-    // Generator is async-reentrant
-    std::vector<Future<std::shared_ptr<RecordBatch>>> futures;
-    for (int i = 0; i < num_batches_written_; ++i) {
-      futures.push_back(generator());
-    }
-    auto fut = generator();
-    EXPECT_FINISHES_OK_AND_EQ(nullptr, fut);
-    for (auto& future : futures) {
-      EXPECT_FINISHES_OK_AND_ASSIGN(auto batch, future);
-      out_batches->push_back(batch);
-    }
-
     // The generator doesn't track stats.
     EXPECT_EQ(nullptr, out_stats);
 
+    auto read_batches = [&](bool pre_buffer) -> Result<RecordBatchVector> {
+      std::shared_ptr<io::RandomAccessFile> buf_reader;
+      if (kCoalesce) {
+        // Use a non-zero-copy enabled BufferReader so we can test paths properly
+        buf_reader = std::make_shared<NoZeroCopyBufferReader>(buffer_);
+      } else {
+        buf_reader = std::make_shared<io::BufferReader>(buffer_);
+      }
+      AsyncGenerator<std::shared_ptr<RecordBatch>> generator;
+
+      {
+        auto fut = RecordBatchFileReader::OpenAsync(buf_reader, footer_offset_, options);
+        ARROW_ASSIGN_OR_RAISE(auto reader, fut.result());
+        EXPECT_EQ(num_batches_written_, reader->num_record_batches());
+        if (pre_buffer) {
+          RETURN_NOT_OK(reader->PreBufferMetadata(/*indices=*/{}));
+        }
+        // Generator will keep reader alive internally
+        ARROW_ASSIGN_OR_RAISE(generator, reader->GetRecordBatchGenerator(kCoalesce));
+      }
+
+      // Generator is async-reentrant
+      std::vector<Future<std::shared_ptr<RecordBatch>>> futures;
+      for (int i = 0; i < num_batches_written_; ++i) {
+        futures.push_back(generator());
+      }
+      auto fut = generator();
+      ARROW_ASSIGN_OR_RAISE(auto final_batch, fut.result());
+      EXPECT_EQ(nullptr, final_batch);
+
+      RecordBatchVector batches;
+      for (auto& future : futures) {
+        ARROW_ASSIGN_OR_RAISE(auto batch, future.result());
+        EXPECT_NE(nullptr, batch);
+        batches.push_back(batch);
+      }
+      return batches;
+    };
+
+    ARROW_ASSIGN_OR_RAISE(*out_batches, read_batches(/*pre_buffer=*/false));
+    // Also read with pre-buffered metadata, and check the results are equal
+    ARROW_ASSIGN_OR_RAISE(auto batches_pre_buffered, read_batches(/*pre_buffer=*/true));
+    for (int i = 0; i < num_batches_written_; ++i) {
+      AssertBatchesEqual(*batches_pre_buffered[i], *(*out_batches)[i],
+                         /*check_metadata=*/true);
+    }
     return Status::OK();
   }
 };
@@ -3228,6 +3245,153 @@ TEST(PreBuffering, MixedAccess) {
   auto stats = reader->stats();
   ASSERT_EQ(1, stats.num_dictionary_batches);
   ASSERT_EQ(2, stats.num_record_batches);
+}
+
+Result<std::shared_ptr<Buffer>> MakeIpcFileBuffer(const RecordBatchVector& batches) {
+  ARROW_ASSIGN_OR_RAISE(auto sink, io::BufferOutputStream::Create());
+  ARROW_ASSIGN_OR_RAISE(auto writer, MakeFileWriter(sink.get(), batches[0]->schema()));
+  for (const auto& batch : batches) {
+    RETURN_NOT_OK(writer->WriteRecordBatch(*batch));
+  }
+  RETURN_NOT_OK(writer->Close());
+  return sink->Finish();
+}
+
+// Return the footer Block of record batch `index` in the IPC file `file_buffer`
+const flatbuf::Block* FindRecordBatchBlock(const Buffer& file_buffer, int index) {
+  const uint8_t* data = file_buffer.data();
+  const int64_t size = file_buffer.size();
+  const int64_t file_end_size =
+      static_cast<int64_t>(strlen(internal::kArrowMagicBytes) + sizeof(int32_t));
+  int32_t footer_length;
+  std::memcpy(&footer_length, data + size - file_end_size, sizeof(int32_t));
+  footer_length = bit_util::FromLittleEndian(footer_length);
+  const flatbuf::Footer* footer =
+      flatbuf::GetFooter(data + size - file_end_size - footer_length);
+  return footer->recordBatches()->Get(index);
+}
+
+// Return a copy of the IPC file `file_buffer` where the footer Block of
+// record batch `index` is replaced with `new_block`.
+Result<std::shared_ptr<Buffer>> ReplaceRecordBatchBlock(
+    const std::shared_ptr<Buffer>& file_buffer, int index,
+    const flatbuf::Block& new_block) {
+  const flatbuf::Block* block = FindRecordBatchBlock(*file_buffer, index);
+  const int64_t block_position =
+      reinterpret_cast<const uint8_t*>(block) - file_buffer->data();
+
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<Buffer> out,
+                        AllocateBuffer(file_buffer->size()));
+  std::memcpy(out->mutable_data(), file_buffer->data(), file_buffer->size());
+  std::memcpy(out->mutable_data() + block_position, &new_block, sizeof(flatbuf::Block));
+  return out;
+}
+
+// GH-48924 (CVE-2026-25087): reading binary view / string view data, which
+// has variadic buffers, from an IPC file with pre-buffered metadata must not
+// write the read buffers through dangling pointers.
+TEST(PreBuffering, VariadicBuffers) {
+  for (const bool with_nulls : {false, true}) {
+    ARROW_SCOPED_TRACE("with_nulls = ", with_nulls);
+    std::shared_ptr<RecordBatch> batch;
+    ASSERT_OK(MakeStringTypesRecordBatch(&batch, with_nulls, /*with_view_types=*/true));
+    int num_view_columns = 0;
+    for (const auto& column : batch->columns()) {
+      if (::arrow::internal::has_variadic_buffers(column->type_id())) {
+        // Several variadic buffers, so that loading them must grow the
+        // buffer vector of the ArrayData.
+        ASSERT_GT(column->data()->buffers.size(), 4u);
+        ++num_view_columns;
+      }
+    }
+    ASSERT_EQ(num_view_columns, 2);
+
+    ASSERT_OK_AND_ASSIGN(auto file_buffer, MakeIpcFileBuffer({batch, batch, batch}));
+
+    for (const bool pre_buffer : {false, true}) {
+      ARROW_SCOPED_TRACE("pre_buffer = ", pre_buffer);
+      auto buffer_reader = std::make_shared<io::BufferReader>(file_buffer);
+      ASSERT_OK_AND_ASSIGN(auto reader, RecordBatchFileReader::Open(buffer_reader));
+      ASSERT_EQ(3, reader->num_record_batches());
+      if (pre_buffer) {
+        ASSERT_OK(reader->PreBufferMetadata(/*indices=*/{}));
+      }
+      for (int i = 0; i < reader->num_record_batches(); ++i) {
+        ASSERT_OK_AND_ASSIGN(auto read_batch, reader->ReadRecordBatch(i));
+        ASSERT_OK(read_batch->ValidateFull());
+        AssertBatchesEqual(*batch, *read_batch, /*check_metadata=*/true);
+      }
+    }
+  }
+}
+
+// Buffers of a pre-buffered record batch must lie within the body advertised
+// by the footer Block.
+TEST(PreBuffering, BufferExceedsBlockBody) {
+  std::shared_ptr<RecordBatch> batch;
+  ASSERT_OK(MakeStringTypesRecordBatch(&batch, /*with_nulls=*/true,
+                                       /*with_view_types=*/true));
+  ASSERT_OK_AND_ASSIGN(auto file_buffer, MakeIpcFileBuffer({batch}));
+  const flatbuf::Block* block = FindRecordBatchBlock(*file_buffer, 0);
+  ASSERT_GT(block->bodyLength(), 8);
+  ASSERT_OK_AND_ASSIGN(
+      auto truncated_file_buffer,
+      ReplaceRecordBatchBlock(
+          file_buffer, 0,
+          flatbuf::Block(block->offset(), block->metaDataLength(), /*bodyLength=*/8)));
+
+  auto buffer_reader = std::make_shared<io::BufferReader>(truncated_file_buffer);
+  ASSERT_OK_AND_ASSIGN(auto reader, RecordBatchFileReader::Open(buffer_reader));
+  ASSERT_OK(reader->PreBufferMetadata(/*indices=*/{}));
+  EXPECT_RAISES_WITH_MESSAGE_THAT(Invalid, ::testing::HasSubstr("exceeds IPC file area"),
+                                  reader->ReadRecordBatch(0));
+}
+
+// Blocks in the IPC file footer must be well-formed and lie before the footer.
+TEST(RecordBatchFileReader, InvalidFooterBlock) {
+  std::shared_ptr<RecordBatch> batch;
+  ASSERT_OK(MakeIntRecordBatch(&batch));
+  ASSERT_OK_AND_ASSIGN(auto file_buffer, MakeIpcFileBuffer({batch}));
+  const flatbuf::Block* block = FindRecordBatchBlock(*file_buffer, 0);
+  const int64_t offset = block->offset();
+  const int32_t metadata_length = block->metaDataLength();
+  const int64_t body_length = block->bodyLength();
+
+  const std::vector<flatbuf::Block> invalid_blocks = {
+      // Negative values
+      flatbuf::Block(-8, metadata_length, body_length),
+      flatbuf::Block(offset, -8, body_length),
+      flatbuf::Block(offset, metadata_length, -8),
+      // Block end overflows
+      flatbuf::Block(offset, metadata_length, std::numeric_limits<int64_t>::max() - 7),
+      // Block end is past the footer offset
+      flatbuf::Block(file_buffer->size(), metadata_length, body_length),
+      flatbuf::Block(offset, metadata_length, file_buffer->size()),
+  };
+  for (const auto& invalid_block : invalid_blocks) {
+    ARROW_SCOPED_TRACE("offset = ", invalid_block.offset(),
+                       ", metadata_length = ", invalid_block.metaDataLength(),
+                       ", body_length = ", invalid_block.bodyLength());
+    ASSERT_OK_AND_ASSIGN(auto invalid_file_buffer,
+                         ReplaceRecordBatchBlock(file_buffer, 0, invalid_block));
+    for (const bool pre_buffer : {false, true}) {
+      ARROW_SCOPED_TRACE("pre_buffer = ", pre_buffer);
+      auto buffer_reader = std::make_shared<io::BufferReader>(invalid_file_buffer);
+      ASSERT_OK_AND_ASSIGN(auto reader, RecordBatchFileReader::Open(buffer_reader));
+      if (pre_buffer) {
+        EXPECT_RAISES_WITH_MESSAGE_THAT(
+            IOError, ::testing::HasSubstr("Invalid Block in IPC file footer"),
+            reader->PreBufferMetadata(/*indices=*/{}));
+      } else {
+        EXPECT_RAISES_WITH_MESSAGE_THAT(
+            IOError, ::testing::HasSubstr("Invalid Block in IPC file footer"),
+            reader->ReadRecordBatch(0));
+        EXPECT_RAISES_WITH_MESSAGE_THAT(
+            IOError, ::testing::HasSubstr("Invalid Block in IPC file footer"),
+            reader->CountRows());
+      }
+    }
+  }
 }
 
 }  // namespace test

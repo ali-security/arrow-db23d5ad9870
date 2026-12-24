@@ -2494,6 +2494,16 @@ constexpr bool HasValidityBitmap(Type::type id) {
   }
 }
 
+constexpr bool has_variadic_buffers(Type::type id) {
+  switch (id) {
+    case Type::BINARY_VIEW:
+    case Type::STRING_VIEW:
+      return true;
+    default:
+      return false;
+  }
+}
+
 ARROW_EXPORT
 std::string ToString(Type::type id);
 

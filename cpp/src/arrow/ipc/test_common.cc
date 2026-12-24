@@ -367,11 +367,21 @@ static Status MakeBinaryArrayWithUniqueValues(int64_t length, bool include_nulls
                                               MemoryPool* pool,
                                               std::shared_ptr<Array>* out) {
   BuilderType builder(pool);
+  if constexpr (std::is_base_of_v<BinaryViewBuilder, BuilderType>) {
+    // Try to emit several variadic buffers by choosing a small block size.
+    builder.SetBlockSize(512);
+  }
   for (int64_t i = 0; i < length; ++i) {
     if (include_nulls && (i % 7 == 0)) {
       RETURN_NOT_OK(builder.AppendNull());
     } else {
-      RETURN_NOT_OK(builder.Append(std::to_string(i)));
+      // Make sure that some strings are long enough to have non-inline binary views
+      const auto base = std::to_string(i);
+      std::string value;
+      for (int64_t j = 0; j < 3 * (i % 10); ++j) {
+        value += base;
+      }
+      RETURN_NOT_OK(builder.Append(value));
     }
   }
   return builder.Finish(out);
